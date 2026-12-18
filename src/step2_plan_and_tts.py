@@ -279,15 +279,13 @@ def build_timeline_from_scenes(
         except (TypeError, ValueError):
             pref_s, pref_e = None, None
 
-        # 将当前 slot 切分为 1~N 段快节奏镜头（单段尽量 <= 2.8s 且不超过素材本身总长）
+        # 优先让整句台词锁定在对应的主绑定素材内，避免一句话没说完就提前串镜到其他主题；
+        # 仅当单句实际时长超出该素材总长时，才自动衔接下一段备选素材补齐。
         remaining = slot_dur
         first_chunk = True
         while remaining > 0.02:
             clip = primary_clip if first_chunk else next_alt_clip(last_clip_id)
-            if remaining > 3.2 and len(sorted_clips) > 1:
-                chunk_dur = min(2.2, remaining / 2.0, clip.duration)
-            else:
-                chunk_dur = min(remaining, clip.duration)
+            chunk_dur = min(remaining, clip.duration)
 
             # 避免尾部产生极短碎帧 (< 0.4s)
             if 0 < (remaining - chunk_dur) < 0.4 and (chunk_dur + (remaining - chunk_dur)) <= clip.duration:

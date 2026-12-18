@@ -110,8 +110,16 @@ def escape_ass_text(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
+def clean_subtitle_display_text(text: str) -> str:
+    """去除抖音字幕行尾显得死板的句号/逗号等标点（保留感叹号与问号）。"""
+    cleaned = text.strip()
+    cleaned = cleaned.rstrip("。，、；,.")
+    return cleaned or text.strip()
+
+
 def smart_wrap_text(text: str, highlights: list[str], max_chars_per_line: int = 13) -> str:
     """若单句超过 max_chars_per_line 字，在标点或中点插入 ASS 换行符 \\N（避免截断高亮词）。"""
+    text = clean_subtitle_display_text(text)
     if len(text) <= max_chars_per_line:
         return text
 
@@ -155,8 +163,8 @@ def smart_wrap_text(text: str, highlights: list[str], max_chars_per_line: int = 
 
     if best_idx is None:
         return text
-    left = text[:best_idx].rstrip("，、 ")
-    right = text[best_idx:].lstrip("，、 ")
+    left = text[:best_idx].rstrip("，。、；, ")
+    right = text[best_idx:].lstrip("，。、；, ").rstrip("。，、；,.")
     return f"{left}\n{right}"
 
 
