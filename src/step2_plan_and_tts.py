@@ -1,0 +1,452 @@
+"""
+Step 2（模块 2）：脚本编排、词画对齐与 TTS 配音时间轴生成。
+
+流程：
+1. 读取 clips_index.json 与 brief.json；
+2. 调用大模型按 prompts/plan_montage.txt 生成抖音口语短句脚本与镜头绑定；
+3. 使用 edge-tts 逐句合成配音并精确测量每句真实时长，中间插入自然停顿，拼成连续 voice_track.wav；
+4. 按真实音频时长反推画面截取区间（长句自动快切为多段 1.6~2.6s 镜头），保证音画 0 漂移；
+5. 自动查找 assets/bgm/ 下的背景音乐（若未显式指定），输出严格校验通过的 work/timeline.json。
+
+用法：
+    python -m src.step2_plan_and_tts --clips work/clips_index.json --brief mocks/brief.example.json --output work/timeline.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from src.llm_client import call_llm_json
+from src.schema import (
+    AudioConfig,
+    BriefConfig,
+    ClipRecord,
+    ClipsIndex,
+    SubtitleItem,
+    Timeline,
+    TimelineMeta,
+    VideoSegment,
+)
+
+load_dotenv()
+
+BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
+
+
+def probe_audio_duration(audio_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(audio_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return float(res.stdout.strip())
+
+
+async def _synthesize_edge_tts(text: str, out_mp3: Path, voice: str, rate: str) -> None:
+    import edge_tts
+
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    await communicate.save(str(out_mp3))
+
+
+def synthesize_sentences(
+    sentences: list[str],
+    audio_dir: Path,
+    voice: str,
+    rate: str,
+    pause_sec: float = 0.14,
+) -> tuple[Path, list[tuple[float, float]], float]:
+    """
+    逐句合成语音并拼接为单条 48kHz 立体声 WAV：
+    返回 (voice_track_wav_path, [(sub_start, sub_end), ...], total_duration_sec)。
+    """
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    seg_dir = audio_dir / "segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    # 先生成单段标准静音片段用于句间自然气口
+    silence_wav = seg_dir / "silence.wav"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            f"{pause_sec:.3f}",
+            "-c:a",
+            "pcm_s16le",
+            str(silence_wav),
+        ],
+        check=True,
+    )
+
+    concat_files: list[Path] = []
+    sub_spans: list[tuple[float, float]] = []
+    cursor = 0.0
+
+    for idx, text in enumerate(sentences, start=1):
+        mp3_path = seg_dir / f"line_{idx:03d}.mp3"
+        wav_path = seg_dir / f"line_{idx:03d}.wav"
+
+        asyncio.run(_synthesize_edge_tts(text, mp3_path, voice=voice, rate=rate))
+        # 转为统一 48kHz stereo PCM 并轻微裁去尾部过长空白
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(mp3_path),
+                "-af",
+                "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB,areverse",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ],
+            check=True,
+        )
+        dur = probe_audio_duration(wav_path)
+        if dur < 0.2:
+            # 极端短句兜底：不裁剪静音直接转码
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(mp3_path),
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_path),
+                ],
+                check=True,
+            )
+            dur = probe_audio_duration(wav_path)
+
+        sub_spans.append((round(cursor, 3), round(cursor + dur, 3)))
+        concat_files.append(wav_path)
+        cursor += dur
+
+        if idx < len(sentences) and pause_sec > 0:
+            concat_files.append(silence_wav)
+            cursor += pause_sec
+
+    # 用 concat demuxer 无损拼接为 voice_track.wav
+    concat_list = seg_dir / "concat_list.txt"
+    concat_list.write_text(
+        "\n".join(f"file '{p.resolve().as_posix()}'" for p in concat_files),
+        encoding="utf-8",
+    )
+    voice_track = audio_dir / "voice_track.wav"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:a",
+            "pcm_s16le",
+            str(voice_track),
+        ],
+        check=True,
+    )
+    total_duration = round(probe_audio_duration(voice_track), 3)
+    # 修正末句字幕不超过音频实际总长
+    if sub_spans and sub_spans[-1][1] > total_duration:
+        s0, _ = sub_spans[-1]
+        sub_spans[-1] = (s0, total_duration)
+
+    return voice_track, sub_spans, total_duration
+
+
+def _pick_window_in_clip(
+    clip: ClipRecord,
+    needed_dur: float,
+    preferred_start: float | None = None,
+    preferred_end: float | None = None,
+) -> tuple[float, float]:
+    """在单段素材内挑选长度为 needed_dur 的安全高光窗口，保证不越界。"""
+    dur = clip.duration
+    actual_len = min(needed_dur, dur)
+
+    if preferred_start is not None and preferred_end is not None and preferred_end > preferred_start:
+        center = (preferred_start + preferred_end) / 2.0
+    elif clip.highlights:
+        hl = clip.highlights[0]
+        center = (hl.start + hl.end) / 2.0
+    else:
+        center = dur / 2.0
+
+    src_start = center - actual_len / 2.0
+    src_start = max(0.0, min(src_start, max(0.0, dur - actual_len)))
+    src_end = src_start + actual_len
+    return round(src_start, 3), round(src_end, 3)
+
+
+def build_timeline_from_scenes(
+    scenes: list[dict],
+    clips_index: ClipsIndex,
+    brief: BriefConfig,
+    voice_track: Path,
+    sub_spans: list[tuple[float, float]],
+    total_duration: float,
+    bgm_path: Path | None,
+) -> Timeline:
+    """将编剧分镜 + 真实语音时间戳组装为严格无缝衔接的 Timeline 对象。"""
+    clip_map = {c.clip_id: c for c in clips_index.clips}
+    # 按画质评分排序作为补充镜头池（用于长句自动快切或无效 ID 兜底）
+    sorted_clips = sorted(clips_index.clips, key=lambda c: c.quality_score, reverse=True)
+    pool_idx = 0
+
+    def next_alt_clip(avoid_id: str | None) -> ClipRecord:
+        nonlocal pool_idx
+        for _ in range(len(sorted_clips)):
+            cand = sorted_clips[pool_idx % len(sorted_clips)]
+            pool_idx += 1
+            if cand.clip_id != avoid_id or len(sorted_clips) == 1:
+                return cand
+        return sorted_clips[0]
+
+    video_segments: list[VideoSegment] = []
+    subtitles: list[SubtitleItem] = []
+    seg_id = 1
+    last_clip_id: str | None = None
+    dst_cursor = 0.0
+
+    for i, scene in enumerate(scenes):
+        sub_start, sub_end = sub_spans[i]
+        # 当前场景画面占位终点：延伸至下一句开头（覆盖句间静音气口，画面无缝不断），末句延伸至音频总长
+        slot_end = sub_spans[i + 1][0] if (i + 1) < len(sub_spans) else total_duration
+        slot_dur = round(slot_end - dst_cursor, 3)
+
+        # 构建字幕项（严格过滤未出现在文本中的高亮词）
+        text = str(scene["spoken_text"]).strip()
+        raw_hl = [str(k).strip() for k in (scene.get("highlights") or []) if str(k).strip()]
+        valid_hl = [k for k in raw_hl if k in text][:2]
+        subtitles.append(
+            SubtitleItem(
+                start=sub_start,
+                end=sub_end,
+                text=text,
+                highlights=valid_hl,
+                style=brief.subtitle_style,
+            )
+        )
+
+        # 解析主绑定素材
+        raw_cid = str(scene.get("clip_id") or "").strip()
+        primary_clip = clip_map.get(raw_cid) or next_alt_clip(last_clip_id)
+        pref_s = scene.get("preferred_start")
+        pref_e = scene.get("preferred_end")
+        try:
+            pref_s = float(pref_s) if pref_s is not None else None
+            pref_e = float(pref_e) if pref_e is not None else None
+        except (TypeError, ValueError):
+            pref_s, pref_e = None, None
+
+        # 将当前 slot 切分为 1~N 段快节奏镜头（单段尽量 <= 2.8s 且不超过素材本身总长）
+        remaining = slot_dur
+        first_chunk = True
+        while remaining > 0.02:
+            clip = primary_clip if first_chunk else next_alt_clip(last_clip_id)
+            if remaining > 3.2 and len(sorted_clips) > 1:
+                chunk_dur = min(2.2, remaining / 2.0, clip.duration)
+            else:
+                chunk_dur = min(remaining, clip.duration)
+
+            # 避免尾部产生极短碎帧 (< 0.4s)
+            if 0 < (remaining - chunk_dur) < 0.4 and (chunk_dur + (remaining - chunk_dur)) <= clip.duration:
+                chunk_dur = remaining
+
+            chunk_dur = round(chunk_dur, 3)
+            s_start, s_end = _pick_window_in_clip(
+                clip,
+                needed_dur=chunk_dur,
+                preferred_start=pref_s if first_chunk else None,
+                preferred_end=pref_e if first_chunk else None,
+            )
+            actual_dur = round(s_end - s_start, 3)
+            dst_next = round(dst_cursor + actual_dur, 3)
+
+            video_segments.append(
+                VideoSegment(
+                    seg_id=seg_id,
+                    clip_id=clip.clip_id,
+                    clip_path=clip.path,
+                    src_start=s_start,
+                    src_end=s_end,
+                    dst_start=round(dst_cursor, 3),
+                    dst_end=dst_next,
+                )
+            )
+            seg_id += 1
+            last_clip_id = clip.clip_id
+            dst_cursor = dst_next
+            remaining = round(slot_end - dst_cursor, 3)
+            first_chunk = False
+
+    # 精确对齐最终总时长到画面末段终点（误差一般在毫秒级）
+    final_total = round(video_segments[-1].dst_end, 3)
+    if subtitles and subtitles[-1].end > final_total:
+        subtitles[-1].end = final_total
+
+    audio_cfg = AudioConfig(
+        voice_track=voice_track.as_posix(),
+        bgm_track=bgm_path.as_posix() if bgm_path else None,
+        bgm_volume_db=-22.0,
+        ducking=True,
+        target_lufs=-14.0,
+    )
+    return Timeline(
+        version="1.0",
+        meta=TimelineMeta(width=1080, height=1920, fps=30, total_duration=final_total),
+        audio=audio_cfg,
+        video_segments=video_segments,
+        subtitles=subtitles,
+    )
+
+
+def discover_default_bgm(bgm_dir: Path = Path("assets/bgm")) -> Path | None:
+    if not bgm_dir.exists():
+        return None
+    candidates = sorted(
+        p for p in bgm_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in BGM_EXTENSIONS
+    )
+    return candidates[0] if candidates else None
+
+
+def run_step2(
+    clips_index_path: Path,
+    brief_path: Path,
+    audio_dir: Path,
+    output_json: Path,
+    bgm_path: Path | None = None,
+    prompt_path: Path = Path("prompts/plan_montage.txt"),
+) -> Timeline:
+    """读取素材索引与卖点，生成口播配音与严格对齐的 timeline.json。"""
+    clips_index = ClipsIndex.model_validate(json.loads(clips_index_path.read_text(encoding="utf-8")))
+    brief = BriefConfig.model_validate(json.loads(brief_path.read_text(encoding="utf-8")))
+
+    system_prompt = prompt_path.read_text(encoding="utf-8").replace(
+        "{{target_duration_sec}}", f"{brief.target_duration_sec:.0f}"
+    )
+    user_payload = {
+        "brief": brief.model_dump(),
+        "clips_index": clips_index.model_dump(),
+    }
+    print("[Step 2] 正在调用大模型生成抖音口播脚本与镜头匹配...")
+    plan_raw = call_llm_json(
+        system_prompt=system_prompt,
+        user_text=json.dumps(user_payload, ensure_ascii=False, indent=2),
+    )
+
+    scenes = [
+        s for s in (plan_raw.get("scenes") or [])
+        if isinstance(s, dict) and str(s.get("spoken_text") or "").strip()
+    ]
+    if not scenes:
+        raise RuntimeError(f"大模型未返回有效分镜 scenes:\n{json.dumps(plan_raw, ensure_ascii=False)[:500]}")
+
+    title = str(plan_raw.get("title") or brief.topic).strip()
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    (output_json.parent / "suggested_title.txt").write_text(title, encoding="utf-8")
+    print(f"[Step 2] 编剧完成，共 {len(scenes)} 句分镜 | 建议标题: {title}")
+
+    voice = (os.getenv("TTS_VOICE") or "zh-CN-XiaoxiaoNeural").strip()
+    rate = (os.getenv("TTS_RATE") or "+5%").strip()
+    print(f"[Step 2] 正在合成配音 (edge-tts | {voice} | 语速 {rate}) ...")
+    sentences = [str(s["spoken_text"]).strip() for s in scenes]
+    voice_track, sub_spans, total_duration = synthesize_sentences(
+        sentences=sentences,
+        audio_dir=audio_dir,
+        voice=voice,
+        rate=rate,
+    )
+    print(f"[Step 2] 主配音已合成: {voice_track}（总时长 {total_duration:.2f}s）")
+
+    resolved_bgm = bgm_path or discover_default_bgm()
+    if resolved_bgm:
+        print(f"[Step 2] 已自动挂载背景音乐: {resolved_bgm}")
+    else:
+        print("[Step 2] 未在 assets/bgm/ 检测到背景音乐，将仅输出人声轨道")
+
+    timeline = build_timeline_from_scenes(
+        scenes=scenes,
+        clips_index=clips_index,
+        brief=brief,
+        voice_track=voice_track,
+        sub_spans=sub_spans,
+        total_duration=total_duration,
+        bgm_path=resolved_bgm,
+    )
+    output_json.write_text(
+        json.dumps(timeline.model_dump(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[Step 2] 完成！剪辑时间轴已写入: {output_json}")
+    return timeline
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Step 2: 脚本编排与 TTS 时间轴生成")
+    parser.add_argument("--clips", type=Path, default=Path("work/clips_index.json"), help="clips_index.json 路径")
+    parser.add_argument("--brief", type=Path, default=Path("mocks/brief.example.json"), help="brief.json 卖点配置路径")
+    parser.add_argument("--audio-dir", type=Path, default=Path("work/audio"), help="音频输出目录")
+    parser.add_argument("--bgm", type=Path, default=None, help="可选：背景音乐路径（相对路径）")
+    parser.add_argument("--output", type=Path, default=Path("work/timeline.json"), help="输出的 timeline.json 路径")
+    parser.add_argument("--prompt", type=Path, default=Path("prompts/plan_montage.txt"), help="编剧 Prompt 路径")
+    args = parser.parse_args()
+
+    try:
+        run_step2(
+            clips_index_path=args.clips,
+            brief_path=args.brief,
+            audio_dir=args.audio_dir,
+            output_json=args.output,
+            bgm_path=args.bgm,
+            prompt_path=args.prompt,
+        )
+        return 0
+    except Exception as exc:
+        print(f"[Step 2 ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
