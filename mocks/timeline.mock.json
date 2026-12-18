@@ -1,0 +1,68 @@
+{
+  "version": "1.0",
+  "meta": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "total_duration": 7.2
+  },
+  "audio": {
+    "voice_track": "work/audio/voice_track.wav",
+    "bgm_track": "assets/bgm/default_bgm.mp3",
+    "bgm_volume_db": -22.0,
+    "ducking": true,
+    "target_lufs": -14.0
+  },
+  "video_segments": [
+    {
+      "seg_id": 1,
+      "clip_id": "clip_001",
+      "clip_path": "work/normalized/clip_001.mp4",
+      "src_start": 1.2,
+      "src_end": 3.4,
+      "dst_start": 0.0,
+      "dst_end": 2.2
+    },
+    {
+      "seg_id": 2,
+      "clip_id": "clip_002",
+      "clip_path": "work/normalized/clip_002.mp4",
+      "src_start": 0.8,
+      "src_end": 3.2,
+      "dst_start": 2.2,
+      "dst_end": 4.6
+    },
+    {
+      "seg_id": 3,
+      "clip_id": "clip_003",
+      "clip_path": "work/normalized/clip_003.mp4",
+      "src_start": 1.0,
+      "src_end": 3.6,
+      "dst_start": 4.6,
+      "dst_end": 7.2
+    }
+  ],
+  "subtitles": [
+    {
+      "start": 0.0,
+      "end": 2.2,
+      "text": "示例第1句开场钩子字幕",
+      "highlights": ["开场钩子"],
+      "style": "lower_center_highlight"
+    },
+    {
+      "start": 2.2,
+      "end": 4.6,
+      "text": "示例第2句展示核心卖点",
+      "highlights": ["核心卖点"],
+      "style": "lower_center_highlight"
+    },
+    {
+      "start": 4.6,
+      "end": 7.2,
+      "text": "示例第3句细节特写与收尾",
+      "highlights": ["细节特写"],
+      "style": "lower_center_highlight"
+    }
+  ]
+}

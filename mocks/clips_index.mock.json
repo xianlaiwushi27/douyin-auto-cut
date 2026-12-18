@@ -1,0 +1,66 @@
+{
+  "version": "1.0",
+  "normalized_dir": "work/normalized",
+  "clips": [
+    {
+      "clip_id": "clip_001",
+      "path": "work/normalized/clip_001.mp4",
+      "duration": 8.5,
+      "width": 1080,
+      "height": 1920,
+      "fps": 30.0,
+      "shot_type": "action",
+      "summary": "示例：近景展示核心制作/操作过程，画面动态感强且光线充足",
+      "tags": ["示例标签1", "动态过程", "强视觉"],
+      "quality_score": 9.2,
+      "highlights": [
+        {
+          "start": 1.2,
+          "end": 4.0,
+          "desc": "示例：主体动作最完整、构图最稳定的 2.8 秒片段",
+          "score": 9.5
+        }
+      ]
+    },
+    {
+      "clip_id": "clip_002",
+      "path": "work/normalized/clip_002.mp4",
+      "duration": 7.2,
+      "width": 1080,
+      "height": 1920,
+      "fps": 30.0,
+      "shot_type": "wide",
+      "summary": "示例：环境全景缓慢横移，交代整体空间氛围与布局",
+      "tags": ["环境全景", "空间氛围"],
+      "quality_score": 8.4,
+      "highlights": [
+        {
+          "start": 0.8,
+          "end": 3.6,
+          "desc": "示例：运镜平稳、视野开阔的全景段",
+          "score": 8.6
+        }
+      ]
+    },
+    {
+      "clip_id": "clip_003",
+      "path": "work/normalized/clip_003.mp4",
+      "duration": 6.8,
+      "width": 1080,
+      "height": 1920,
+      "fps": 30.0,
+      "shot_type": "closeup",
+      "summary": "示例：成品细节特写，色彩饱满清晰，适合收尾定格展示",
+      "tags": ["成品特写", "细节展示"],
+      "quality_score": 9.0,
+      "highlights": [
+        {
+          "start": 1.0,
+          "end": 4.2,
+          "desc": "示例：焦点清晰、质感突出的特写段",
+          "score": 9.1
+        }
+      ]
+    }
+  ]
+}
