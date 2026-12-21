@@ -4,9 +4,12 @@ Step 2（模块 2）：脚本编排、词画对齐与 TTS 配音时间轴生成�
 流程：
 1. 读取 clips_index.json 与 brief.json；
 2. 调用大模型按 prompts/plan_montage.txt 生成抖音口语短句脚本与镜头绑定；
-3. 使用 edge-tts 逐句合成配音并精确测量每句真实时长，中间插入自然停顿，拼成连续 voice_track.wav；
-4. 按真实音频时长反推画面截取区间（长句自动快切为多段 1.6~2.6s 镜头），保证音画 0 漂移；
-5. 自动查找 assets/bgm/ 下的背景音乐（若未显式指定），输出严格校验通过的 work/timeline.json。
+3. 支持可插拔 TTS 引擎（.env 中通过 TTS_PROVIDER 切换）：
+   - minimax（推荐）：MiniMax T2A v2 大模型真人感配音（speech-2.8-hd / speech-02-hd，支持情绪与声音克隆）
+   - edge_tts（免费兜底）：微软 Edge 神经语音
+4. 逐句合成并精确测量每句真实时长，插入自然短停顿，拼成连续 voice_track.wav；
+5. 按真实音频时长反推画面截取区间（整句锁定主素材防提前串镜），保证音画 0 漂移；
+6. 自动查找 assets/bgm/ 下的背景音乐，输出严格校验通过的 work/timeline.json。
 
 用法：
     python -m src.step2_plan_and_tts --clips work/clips_index.json --brief mocks/brief.example.json --output work/timeline.json
@@ -20,6 +23,9 @@ import json
 import os
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -63,41 +69,162 @@ async def _synthesize_edge_tts(text: str, out_mp3: Path, voice: str, rate: str) 
     await communicate.save(str(out_mp3))
 
 
+def _synthesize_minimax_tts(
+    text: str,
+    out_mp3: Path,
+    model: str,
+    voice_id: str,
+    speed: float = 1.06,
+    emotion: str = "happy",
+    vol: float = 1.0,
+    pitch: int = 0,
+    max_retries: int = 2,
+) -> None:
+    """调用 MiniMax T2A v2 HTTP API 合成高拟真 MP3 语音（纯标准库，无额外依赖）。"""
+    api_key = (os.getenv("MINIMAX_API_KEY") or "").strip()
+    if not api_key or api_key.startswith("your_"):
+        raise RuntimeError("缺少有效的 MINIMAX_API_KEY，请在本地 .env 中配置后重试。")
+
+    base_url = (os.getenv("MINIMAX_BASE_URL") or "https://api.minimaxi.com").rstrip("/")
+    url = f"{base_url}/v1/t2a_v2"
+    group_id = (os.getenv("MINIMAX_GROUP_ID") or "").strip()
+    if group_id:
+        url += f"?GroupId={group_id}"
+
+    voice_setting: dict = {
+        "voice_id": voice_id,
+        "speed": speed,
+        "vol": vol,
+        "pitch": pitch,
+    }
+    if emotion:
+        voice_setting["emotion"] = emotion
+
+    payload = {
+        "model": model,
+        "text": text,
+        "stream": False,
+        "voice_setting": voice_setting,
+        "audio_setting": {
+            "sample_rate": 32000,
+            "bitrate": 128000,
+            "format": "mp3",
+            "channel": 1,
+        },
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            last_err = RuntimeError(f"MiniMax TTS HTTP {exc.code}: {err_body[:400]}")
+            if exc.code in {429, 500, 502, 503, 504} and attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise last_err from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_err = RuntimeError(f"MiniMax TTS 网络请求失败: {exc}")
+            if attempt < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise last_err from exc
+
+        base_resp = data.get("base_resp") or {}
+        status_code = base_resp.get("status_code", 0)
+        if status_code != 0:
+            msg = base_resp.get("status_msg") or json.dumps(base_resp, ensure_ascii=False)
+            last_err = RuntimeError(f"MiniMax TTS 返回错误 (code={status_code}): {msg}")
+            if status_code in {1002, 1039} and attempt < max_retries:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise last_err
+
+        audio_hex = (data.get("data") or {}).get("audio") or ""
+        if not audio_hex:
+            raise RuntimeError(f"MiniMax TTS 未返回音频数据: {json.dumps(data, ensure_ascii=False)[:400]}")
+
+        out_mp3.write_bytes(bytes.fromhex(audio_hex))
+        return
+
+    raise last_err or RuntimeError("MiniMax TTS 合成失败")
+
+
 def synthesize_sentences(
     sentences: list[str],
     audio_dir: Path,
-    voice: str,
-    rate: str,
-    pause_sec: float = 0.14,
+    provider: str | None = None,
+    voice: str | None = None,
+    rate: str | None = None,
+    pause_sec: float | None = None,
 ) -> tuple[Path, list[tuple[float, float]], float]:
     """
     逐句合成语音并拼接为单条 48kHz 立体声 WAV：
     返回 (voice_track_wav_path, [(sub_start, sub_end), ...], total_duration_sec)。
     """
+    tts_provider = (provider or os.getenv("TTS_PROVIDER") or "edge_tts").strip().lower()
+    if pause_sec is None:
+        try:
+            pause_sec = float(os.getenv("TTS_PAUSE_SEC") or "0.08")
+        except ValueError:
+            pause_sec = 0.08
+    pause_sec = max(0.0, min(0.5, pause_sec))
+
+    # 读取各引擎参数
+    edge_voice = (voice or os.getenv("TTS_VOICE") or "zh-CN-XiaoxiaoNeural").strip()
+    edge_rate = (rate or os.getenv("TTS_RATE") or "+5%").strip()
+
+    mm_model = (os.getenv("MINIMAX_MODEL") or "speech-2.8-hd").strip()
+    mm_voice = (voice or os.getenv("MINIMAX_VOICE_ID") or "female-tianmei").strip()
+    mm_emotion = (os.getenv("MINIMAX_EMOTION") or "happy").strip()
+    try:
+        mm_speed = float(os.getenv("MINIMAX_SPEED") or "1.06")
+    except ValueError:
+        mm_speed = 1.06
+
+    if tts_provider == "minimax":
+        print(
+            f"[Step 2] 正在合成配音 (MiniMax | {mm_model} | 音色={mm_voice} | "
+            f"语速={mm_speed} | 情绪={mm_emotion or '默认'} | 句间停顿={pause_sec}s) ..."
+        )
+    elif tts_provider == "edge_tts":
+        print(f"[Step 2] 正在合成配音 (edge-tts | {edge_voice} | 语速={edge_rate} | 停顿={pause_sec}s) ...")
+    else:
+        raise ValueError(f"不支持的 TTS_PROVIDER: {tts_provider}（可选: minimax | edge_tts）")
+
     audio_dir.mkdir(parents=True, exist_ok=True)
     seg_dir = audio_dir / "segments"
     seg_dir.mkdir(parents=True, exist_ok=True)
 
     # 先生成单段标准静音片段用于句间自然气口
     silence_wav = seg_dir / "silence.wav"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=48000:cl=stereo",
-            "-t",
-            f"{pause_sec:.3f}",
-            "-c:a",
-            "pcm_s16le",
-            str(silence_wav),
-        ],
-        check=True,
-    )
+    if pause_sec > 0:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo",
+                "-t",
+                f"{pause_sec:.3f}",
+                "-c:a",
+                "pcm_s16le",
+                str(silence_wav),
+            ],
+            check=True,
+        )
 
     concat_files: list[Path] = []
     sub_spans: list[tuple[float, float]] = []
@@ -107,8 +234,19 @@ def synthesize_sentences(
         mp3_path = seg_dir / f"line_{idx:03d}.mp3"
         wav_path = seg_dir / f"line_{idx:03d}.wav"
 
-        asyncio.run(_synthesize_edge_tts(text, mp3_path, voice=voice, rate=rate))
-        # 转为统一 48kHz stereo PCM 并轻微裁去尾部过长空白
+        if tts_provider == "minimax":
+            _synthesize_minimax_tts(
+                text=text,
+                out_mp3=mp3_path,
+                model=mm_model,
+                voice_id=mm_voice,
+                speed=mm_speed,
+                emotion=mm_emotion,
+            )
+        else:
+            asyncio.run(_synthesize_edge_tts(text, mp3_path, voice=edge_voice, rate=edge_rate))
+
+        # 转为统一 48kHz stereo PCM 并轻度裁去编码首尾多余空白，保持语调紧凑连贯
         subprocess.run(
             [
                 "ffmpeg",
@@ -118,7 +256,7 @@ def synthesize_sentences(
                 "-i",
                 str(mp3_path),
                 "-af",
-                "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-45dB,areverse",
+                "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse",
                 "-ar",
                 "48000",
                 "-ac",
@@ -186,7 +324,6 @@ def synthesize_sentences(
         check=True,
     )
     total_duration = round(probe_audio_duration(voice_track), 3)
-    # 修正末句字幕不超过音频实际总长
     if sub_spans and sub_spans[-1][1] > total_duration:
         s0, _ = sub_spans[-1]
         sub_spans[-1] = (s0, total_duration)
@@ -229,7 +366,6 @@ def build_timeline_from_scenes(
 ) -> Timeline:
     """将编剧分镜 + 真实语音时间戳组装为严格无缝衔接的 Timeline 对象。"""
     clip_map = {c.clip_id: c for c in clips_index.clips}
-    # 按画质评分排序作为补充镜头池（用于长句自动快切或无效 ID 兜底）
     sorted_clips = sorted(clips_index.clips, key=lambda c: c.quality_score, reverse=True)
     pool_idx = 0
 
@@ -250,11 +386,9 @@ def build_timeline_from_scenes(
 
     for i, scene in enumerate(scenes):
         sub_start, sub_end = sub_spans[i]
-        # 当前场景画面占位终点：延伸至下一句开头（覆盖句间静音气口，画面无缝不断），末句延伸至音频总长
         slot_end = sub_spans[i + 1][0] if (i + 1) < len(sub_spans) else total_duration
         slot_dur = round(slot_end - dst_cursor, 3)
 
-        # 构建字幕项（严格过滤未出现在文本中的高亮词）
         text = str(scene["spoken_text"]).strip()
         raw_hl = [str(k).strip() for k in (scene.get("highlights") or []) if str(k).strip()]
         valid_hl = [k for k in raw_hl if k in text][:2]
@@ -268,7 +402,6 @@ def build_timeline_from_scenes(
             )
         )
 
-        # 解析主绑定素材
         raw_cid = str(scene.get("clip_id") or "").strip()
         primary_clip = clip_map.get(raw_cid) or next_alt_clip(last_clip_id)
         pref_s = scene.get("preferred_start")
@@ -287,7 +420,6 @@ def build_timeline_from_scenes(
             clip = primary_clip if first_chunk else next_alt_clip(last_clip_id)
             chunk_dur = min(remaining, clip.duration)
 
-            # 避免尾部产生极短碎帧 (< 0.4s)
             if 0 < (remaining - chunk_dur) < 0.4 and (chunk_dur + (remaining - chunk_dur)) <= clip.duration:
                 chunk_dur = remaining
 
@@ -318,7 +450,6 @@ def build_timeline_from_scenes(
             remaining = round(slot_end - dst_cursor, 3)
             first_chunk = False
 
-    # 精确对齐最终总时长到画面末段终点（误差一般在毫秒级）
     final_total = round(video_segments[-1].dst_end, 3)
     if subtitles and subtitles[-1].end > final_total:
         subtitles[-1].end = final_total
@@ -386,15 +517,10 @@ def run_step2(
     (output_json.parent / "suggested_title.txt").write_text(title, encoding="utf-8")
     print(f"[Step 2] 编剧完成，共 {len(scenes)} 句分镜 | 建议标题: {title}")
 
-    voice = (os.getenv("TTS_VOICE") or "zh-CN-XiaoxiaoNeural").strip()
-    rate = (os.getenv("TTS_RATE") or "+5%").strip()
-    print(f"[Step 2] 正在合成配音 (edge-tts | {voice} | 语速 {rate}) ...")
     sentences = [str(s["spoken_text"]).strip() for s in scenes]
     voice_track, sub_spans, total_duration = synthesize_sentences(
         sentences=sentences,
         audio_dir=audio_dir,
-        voice=voice,
-        rate=rate,
     )
     print(f"[Step 2] 主配音已合成: {voice_track}（总时长 {total_duration:.2f}s）")
 
