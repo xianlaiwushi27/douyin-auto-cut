@@ -489,8 +489,8 @@ def run_step2(
     prompt_path: Path = Path("prompts/plan_montage.txt"),
 ) -> Timeline:
     """读取素材索引与卖点，生成口播配音与严格对齐的 timeline.json。"""
-    clips_index = ClipsIndex.model_validate(json.loads(clips_index_path.read_text(encoding="utf-8")))
-    brief = BriefConfig.model_validate(json.loads(brief_path.read_text(encoding="utf-8")))
+    clips_index = ClipsIndex.model_validate(json.loads(clips_index_path.read_text(encoding="utf-8-sig")))
+    brief = BriefConfig.model_validate(json.loads(brief_path.read_text(encoding="utf-8-sig")))
 
     system_prompt = prompt_path.read_text(encoding="utf-8").replace(
         "{{target_duration_sec}}", f"{brief.target_duration_sec:.0f}"

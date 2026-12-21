@@ -41,7 +41,7 @@ def run_step3(
     color_enhance: bool = True,
 ) -> Path:
     """消费 timeline.json 并调用 FFmpeg 渲染导出最终抖音竖屏 MP4。"""
-    tl = Timeline.model_validate(json.loads(timeline_path.read_text(encoding="utf-8")))
+    tl = Timeline.model_validate(json.loads(timeline_path.read_text(encoding="utf-8-sig")))
     work_dir.mkdir(parents=True, exist_ok=True)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
 

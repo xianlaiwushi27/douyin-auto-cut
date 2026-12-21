@@ -32,7 +32,7 @@ def load_manifest(normalized_dir: Path) -> list[dict]:
         raise FileNotFoundError(
             f"未找到 {manifest_path}，请先运行 Step 0: python -m src.step0_normalize"
         )
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     return data["clips"]
 
 
@@ -181,7 +181,7 @@ def run_step1(
     existing_map: dict[str, ClipRecord] = {}
     if skip_existing and output_json.exists():
         try:
-            old_index = ClipsIndex.model_validate(json.loads(output_json.read_text(encoding="utf-8")))
+            old_index = ClipsIndex.model_validate(json.loads(output_json.read_text(encoding="utf-8-sig")))
             existing_map = {c.clip_id: c for c in old_index.clips}
         except Exception:
             existing_map = {}

@@ -52,7 +52,7 @@ def resolve_path(raw_path: str) -> Path:
 def validate_brief(path: Path) -> bool:
     print(f"\n[校验] brief.json -> {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         brief = BriefConfig.model_validate(data)
         print(f"  [PASS] 主题: {brief.topic} | 卖点数: {len(brief.selling_points)} | 目标时长: {brief.target_duration_sec}s")
         return True
@@ -64,7 +64,7 @@ def validate_brief(path: Path) -> bool:
 def validate_clips_index(path: Path, check_files: bool = False) -> tuple[bool, ClipsIndex | None]:
     print(f"\n[校验] clips_index.json -> {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         index = ClipsIndex.model_validate(data)
     except (OSError, json.JSONDecodeError, ValidationError) as exc:
         print(f"  [FAIL] clips_index.json 结构校验失败:\n{exc}")
@@ -115,7 +115,7 @@ def validate_timeline(
 ) -> bool:
     print(f"\n[校验] timeline.json -> {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         tl = Timeline.model_validate(data)
     except (OSError, json.JSONDecodeError, ValidationError) as exc:
         print(f"  [FAIL] timeline.json 结构校验失败:\n{exc}")
